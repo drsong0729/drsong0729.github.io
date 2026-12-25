@@ -6,22 +6,26 @@
 // 2. 建立 Firestore Database（正式版模式），把這整份內容貼到「規則」分頁，按「發布」。
 // 3. 專案設定 → 你的應用程式 → 網頁應用程式，複製 firebaseConfig，
 //    貼到 index.html 程式碼開頭的 const FIREBASE = null; 取代 null。
-// 4. 指定站長：先在網站上用自己的 Google 帳號登入一次，到 Authentication 的使用者清單
-//    複製自己的「使用者 UID」，再到 Firestore 新增集合 admins，文件 ID 填那串 UID
-//    （內容隨便放一個欄位，例如 ok: true）。
+// 4. 指定站長：把下面 admin() 裡的「站長的信箱@gmail.com」換成自己的 Gmail 再發布，
+//    之後用那個 Google 帳號在網站上登入就有站長權限。
+//    （也可以在 Firestore 新增集合 admins，文件 ID 填使用者 UID，多開幾位站長。）
 //
 // 誰可以做什麼
 // ・任何人都能看卷宗、附件、附呈（設密碼的內容在資料庫裡是密文）
 // ・訪客和登入的人都能呈文、批示、附呈；每人每案一票，票數只能跟著自己那一票加減
 // ・卷宗由發文者撤案，或由站長下架；附呈由留言者、發文者或站長撤
-// ・檢舉只有站長讀得到；站長名單只能在主控台改
+// ・檢舉和意見反饋只有站長讀得到；站長名單只能在主控台改
 
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
     function signedIn() { return request.auth != null; }
-    function admin() { return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)); }
+    function admin() {
+      return signedIn() && (
+        (request.auth.token.get('email', '') == '站長的信箱@gmail.com' && request.auth.token.get('email_verified', false) == true)
+        || exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
     function mine(data) { return signedIn() && data.by == request.auth.uid; }
     function casePath(id) { return /databases/$(database)/documents/cases/$(id); }
     function votePath(id) { return /databases/$(database)/documents/cases/$(id)/votes/$(request.auth.uid); }
@@ -76,6 +80,23 @@ service cloud.firestore {
         && request.resource.data.w is string && request.resource.data.w.size() <= 40
         && exists(casePath(request.resource.data.c))
         && now(request.resource.data);
+    }
+
+    // 意見反饋：誰都能投，只有站長能看、標記已處理、刪除
+    match /feedback/{fid} {
+      allow read, delete: if admin();
+      allow create: if mine(request.resource.data)
+        && request.resource.data.keys().hasOnly(['k', 'text', 'tel', 's', 'by', 'at'])
+        && request.resource.data.k in ['建議', '問題', '其他']
+        && request.resource.data.text is string
+        && request.resource.data.text.size() > 0
+        && request.resource.data.text.size() <= 1000
+        && short(request.resource.data, 'tel', 60)
+        && sealOk(request.resource.data)
+        && now(request.resource.data);
+      allow update: if admin()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['done'])
+        && request.resource.data.done is bool;
     }
 
     match /cases/{id} {
