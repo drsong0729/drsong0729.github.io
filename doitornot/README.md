@@ -2,7 +2,7 @@
 
 把想做的事、想花的錢寫成公文呈上來，讓網友用紅筆批「可」「准予駁回」「再議」，再蓋上自己的職官章。
 
-網址：https://drsong0729.github.io/kexingma/
+網址：https://drsong0729.github.io/doitornot/
 
 - `index.html`：整個網站（單一檔案，不用編譯）
 - `firestore.rules`：Firestore 安全規則，開頭有上線步驟和站長設定方式
