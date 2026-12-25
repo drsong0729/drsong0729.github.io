@@ -1,0 +1,143 @@
+// 「可,行嗎？」Firestore 安全規則
+//
+// 上線步驟
+// 1. Firebase 主控台 → Authentication → 登入方式：啟用「匿名」和「Google」。
+//    設定 → 已授權網域：加入放網頁的網域（例如 drsong0729.github.io）。
+// 2. 建立 Firestore Database（正式版模式），把這整份內容貼到「規則」分頁，按「發布」。
+// 3. 專案設定 → 你的應用程式 → 網頁應用程式，複製 firebaseConfig，
+//    貼到 index.html 程式碼開頭的 const FIREBASE = null; 取代 null。
+// 4. 指定站長：先在網站上用自己的 Google 帳號登入一次，到 Authentication 的使用者清單
+//    複製自己的「使用者 UID」，再到 Firestore 新增集合 admins，文件 ID 填那串 UID
+//    （內容隨便放一個欄位，例如 ok: true）。
+//
+// 誰可以做什麼
+// ・任何人都能看卷宗、附件、附呈（設密碼的內容在資料庫裡是密文）
+// ・訪客和登入的人都能呈文、批示、附呈；每人每案一票，票數只能跟著自己那一票加減
+// ・卷宗由發文者撤案，或由站長下架；附呈由留言者、發文者或站長撤
+// ・檢舉只有站長讀得到；站長名單只能在主控台改
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function admin() { return signedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)); }
+    function mine(data) { return signedIn() && data.by == request.auth.uid; }
+    function casePath(id) { return /databases/$(database)/documents/cases/$(id); }
+    function votePath(id) { return /databases/$(database)/documents/cases/$(id)/votes/$(request.auth.uid); }
+    function short(data, key, max) { return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= max); }
+    function now(data) { return data.at is number && data.at <= request.time.toMillis() + 300000; }
+
+    // 職官章：職稱 t、姓名 n
+    function sealOk(data) {
+      return !('s' in data) || data.s == null
+        || (data.s is map && data.s.keys().hasOnly(['t', 'n']) && short(data.s, 't', 20) && short(data.s, 'n', 16));
+    }
+
+    // 這個人在這一案，寫入前和寫入後各選了哪一項（沒批過是空字串）
+    function before(id) { return exists(votePath(id)) ? get(votePath(id)).data.v : ''; }
+    function after(id) { return existsAfter(votePath(id)) ? getAfter(votePath(id)).data.v : ''; }
+    function step(id, k) { return (after(id) == k ? 1 : 0) - (before(id) == k ? 1 : 0); }
+    function tallyMatches(id) {
+      let a = get(casePath(id)).data;
+      let b = getAfter(casePath(id)).data;
+      return b.ok == a.ok + step(id, 'ok')
+          && b.no == a.no + step(id, 'no')
+          && b.re == a.re + step(id, 're');
+    }
+
+    // 站長名單：本人只能查自己是不是站長，沒有人能從網頁修改
+    match /admins/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+    }
+
+    // 帳號資料：只放職官章，只有本人能讀寫
+    match /users/{uid} {
+      allow get: if signedIn() && request.auth.uid == uid;
+      allow create, update: if signedIn() && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['s', 'at'])
+        && sealOk(request.resource.data);
+      allow delete: if signedIn() && request.auth.uid == uid;
+    }
+
+    // 流水號：每年一份計數器，一次只能加 1
+    match /counters/{year} {
+      allow read: if true;
+      allow create: if signedIn() && request.resource.data.keys().hasOnly(['n']) && request.resource.data.n == 1;
+      allow update: if signedIn() && request.resource.data.keys().hasOnly(['n']) && request.resource.data.n == resource.data.n + 1;
+    }
+
+    // 檢舉：一人一案一份，只有站長看得到
+    match /reports/{rid} {
+      allow read, delete: if admin();
+      allow create, update: if mine(request.resource.data)
+        && request.resource.data.keys().hasOnly(['c', 'w', 'by', 'at'])
+        && rid == request.resource.data.c + '_' + request.auth.uid
+        && request.resource.data.w is string && request.resource.data.w.size() <= 40
+        && exists(casePath(request.resource.data.c))
+        && now(request.resource.data);
+    }
+
+    match /cases/{id} {
+      allow read: if true;
+
+      allow create: if mine(request.resource.data)
+        && id.matches('^[0-9]{10}$')
+        && request.resource.data.title is string
+        && request.resource.data.title.size() > 0
+        && request.resource.data.title.size() <= 20
+        && request.resource.data.red is bool
+        && request.resource.data.ok == 0
+        && request.resource.data.no == 0
+        && request.resource.data.re == 0
+        && short(request.resource.data, 'nick', 10)
+        && short(request.resource.data, 'subj', 200)
+        && short(request.resource.data, 'body', 2000)
+        && (!('enc' in request.resource.data) || request.resource.data.enc.x.size() <= 24000)
+        && request.resource.data.links.size() <= 3
+        && request.resource.data.imgs.size() <= 4
+        && now(request.resource.data)
+        && request.resource.data.seq == getAfter(/databases/$(database)/documents/counters/$(request.resource.data.y)).data.n;
+
+      // 卷宗送出後內容不能改，只有票數會隨批示變動
+      allow update: if signedIn()
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['ok', 'no', 're'])
+        && tallyMatches(id);
+
+      allow delete: if mine(resource.data) || admin();
+
+      match /votes/{uid} {
+        allow read: if signedIn() && request.auth.uid == uid;
+        allow create, update: if signedIn() && request.auth.uid == uid
+          && request.resource.data.keys().hasOnly(['v', 'at', 's'])
+          && request.resource.data.v in ['ok', 'no', 're']
+          && sealOk(request.resource.data)
+          && tallyMatches(id);
+      }
+
+      match /files/{n} {
+        allow read: if true;
+        allow create: if signedIn()
+          && n in ['0', '1', '2', '3']
+          && getAfter(casePath(id)).data.by == request.auth.uid
+          && short(request.resource.data, 'd', 700000)
+          && short(request.resource.data, 'x', 700000);
+        allow delete: if (signedIn() && get(casePath(id)).data.by == request.auth.uid) || admin();
+      }
+
+      match /notes/{note} {
+        allow read: if true;
+        allow create: if mine(request.resource.data)
+          && exists(casePath(id))
+          && short(request.resource.data, 'nick', 10)
+          && short(request.resource.data, 'text', 300)
+          && short(request.resource.data, 'x', 4000)
+          && sealOk(request.resource.data)
+          && now(request.resource.data);
+        allow delete: if mine(resource.data)
+          || (signedIn() && get(casePath(id)).data.by == request.auth.uid)
+          || admin();
+      }
+    }
+  }
+}
